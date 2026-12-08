@@ -121,6 +121,7 @@ function summarizeRatingRound(round, teams, totals) {
   const neutralCounts = teams.map(() => 0);
   for (const ballot of round.ballots) {
     ballot.scores.forEach((score, index) => {
+      if (score === null) return;
       scores[index] += score;
       totals[index] += score;
       if (score === 0) neutralCounts[index]++;
@@ -228,15 +229,50 @@ router.get('/:id/rating', optionalViewer, async (req, res) => {
   }
 });
 
+function sendRatingStats(res, event) {
+  const batches = [...(event.ratingBatches || [])].reverse();
+  return res.set('Cache-Control', 'private, no-store').json({
+    success: true, data: { title: event.title, batches }
+  });
+}
+
 router.get('/:id/rating/stats', protect, authorize('owner', 'staff'), async (req, res) => {
   if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ success: false, message: 'Event not found.' });
   try {
     const event = await Event.findById(req.params.id).select('title +ratingBatches').lean();
     if (!event) return res.status(404).json({ success: false, message: 'Event not found.' });
-    const batches = [...(event.ratingBatches || [])].reverse();
-    res.set('Cache-Control', 'private, no-store').json({ success: true, data: { title: event.title, batches } });
+    sendRatingStats(res, event);
   } catch {
     res.status(500).json({ success: false, message: 'Could not load voting statistics.' });
+  }
+});
+
+router.delete('/:id/rating/stats/:batchId?', protect, requireEventManager, async (req, res) => {
+  const { id, batchId } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id) || (batchId && !mongoose.isObjectIdOrHexString(batchId))) {
+    return res.status(404).json({ success: false, message: 'Event or saved batch not found.' });
+  }
+  try {
+    const event = await Event.findById(id).select('+ratingBatches');
+    if (!event) return res.status(404).json({ success: false, message: 'Event not found.' });
+    if (batchId) {
+      const batch = event.ratingBatches.id(batchId);
+      if (batch) batch.deleteOne();
+    } else {
+      const batchIds = new Set(Array.isArray(req.body?.batchIds) ? req.body.batchIds : []);
+      if (batchIds.size !== event.ratingBatches.length ||
+          event.ratingBatches.some(batch => !batchIds.has(String(batch._id)))) {
+        return res.status(409).json({ success: false, message: 'Saved batches changed. Review the list and try again.' });
+      }
+      event.ratingBatches = [];
+    }
+    if (event.isModified('ratingBatches')) await event.save();
+    return sendRatingStats(res, event);
+  } catch (error) {
+    if (error.name === 'VersionError') {
+      return res.status(409).json({ success: false, message: 'The event changed. Please try again.' });
+    }
+    res.status(500).json({ success: false, message: 'Could not delete voting statistics.' });
   }
 });
 
@@ -288,8 +324,9 @@ router.post('/:id/rating/:action', protect, async (req, res) => {
         } else {
           const scores = req.body?.scores;
           if (!Array.isArray(scores) || scores.length !== event.ratingTeams.length ||
-              scores.some(score => !Number.isInteger(score) || score < 0 || score > 10)) {
-            return res.status(400).json({ success: false, message: 'Choose Neutral or a score from 1 to 10 for every team.' });
+              scores.every(score => score === null) ||
+              scores.some(score => score !== null && (!Number.isInteger(score) || score < 0 || score > 10))) {
+            return res.status(400).json({ success: false, message: 'Choose Neutral or a score from 1 to 10 for at least one team.' });
           }
           if (round.ballots.some(ballot => ballot.user.equals(req.user._id))) {
             return res.status(409).json({ success: false, message: 'You already voted in this round.' });

@@ -24,6 +24,9 @@
     let ratingBusy = false;
     let ratingUpdating = false;
     let ratingRevision = 0;
+    let canManageRatingStats = false;
+    let savedRatingBatchIds = [];
+    let ratingStatsUpdating = false;
 
     function eventStatus(event, now) {
         if (Date.parse(event.startsAt) > now) return 'upcoming';
@@ -176,7 +179,7 @@
         action.textContent = active ? 'Close round ' + data.rounds.length : 'Start round ' + (data.rounds.length + 1);
         renderRoundControls(data, active);
         byId('ratingStatus').textContent = !active ? 'Voting is closed.' : round.voted ? 'Your scores were saved.'
-            : signedIn ? 'Round ' + data.rounds.length + ' is open. Choose Neutral (0 points) or a score from 1 to 10 for each team.' : 'Sign in to vote.';
+            : signedIn ? 'Round ' + data.rounds.length + ' is open. Choose Neutral (0 points) or a score from 1 to 10 for at least one team.' : 'Sign in to vote.';
         const ballot = byId('ratingBallot');
         ballot.hidden = !active || !signedIn || round.voted;
         if (!ballot.hidden && ballot.dataset.roundId !== round.id) {
@@ -185,8 +188,7 @@
                 const label = document.createElement('label');
                 label.textContent = team;
                 const select = document.createElement('select');
-                select.required = true;
-                select.add(new Option('Choose a score', ''));
+                select.add(new Option('Skip this team', ''));
                 select.add(new Option('Neutral (0 points)', '0'));
                 for (let score = 1; score <= 10; score++) select.add(new Option(score, score));
                 label.append(select);
@@ -202,6 +204,8 @@
     }
 
     function renderRatingStats({ title, batches }) {
+        savedRatingBatchIds = batches.map(batch => batch._id);
+        byId('ratingStatsActions').hidden = !canManageRatingStats || !batches.length;
         byId('eventRatingStatsTitle').textContent = title;
         document.title = title + ' - Voting stats';
         const status = byId('eventRatingStatsStatus');
@@ -210,8 +214,20 @@
         byId('eventRatingBatches').replaceChildren(...batches.map((batch, index) => {
             const section = document.createElement('section');
             section.className = 'events-article events-voting-panel';
+            const header = document.createElement('div');
+            header.className = 'event-attendance-head';
             const heading = document.createElement('h2');
             heading.textContent = 'Batch ' + (batches.length - index);
+            header.append(heading);
+            if (canManageRatingStats) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'events-button events-delete';
+                button.textContent = 'Delete batch';
+                button.setAttribute('aria-label', 'Delete ' + heading.textContent);
+                button.addEventListener('click', () => deleteRatingStats(button, batch._id, heading.textContent));
+                header.append(button);
+            }
             const savedAt = document.createElement('time');
             savedAt.dateTime = batch.savedAt;
             savedAt.textContent = 'Saved ' + dateTime.format(new Date(batch.savedAt));
@@ -227,10 +243,35 @@
                 batch.totals[teamIndex]
             ])));
             results.append(table);
-            section.append(heading, savedAt, results);
+            section.append(header, savedAt, results);
             return section;
         }));
     }
+
+    async function deleteRatingStats(button, batchId, batchLabel) {
+        if (ratingStatsUpdating) return;
+        const prompt = batchId ? 'Permanently delete ' + batchLabel + '?' : 'Permanently clear all saved batches for this event?';
+        if (!window.confirm(prompt)) return;
+        ratingStatsUpdating = true;
+        button.disabled = true;
+        const errorMessage = byId('ratingStatsError');
+        const feedback = byId('ratingStatsFeedback');
+        errorMessage.textContent = '';
+        feedback.textContent = '';
+        try {
+            const result = await api.deleteRatingStats(eventId, batchId, savedRatingBatchIds);
+            renderRatingStats(result.data);
+            feedback.textContent = batchId ? 'Saved batch deleted.' : 'All saved batches cleared.';
+        } catch (error) {
+            errorMessage.textContent = error.message;
+            await api.ratingStats(eventId).then(result => renderRatingStats(result.data)).catch(() => {});
+        } finally {
+            button.disabled = false;
+            ratingStatsUpdating = false;
+        }
+    }
+
+    byId('clearRatingStats').addEventListener('click', event => deleteRatingStats(event.currentTarget));
 
     async function refreshRating() {
         if (ratingBusy || ratingUpdating || document.hidden) return;
@@ -291,8 +332,12 @@
     });
     byId('ratingBallot').addEventListener('submit', event => {
         event.preventDefault();
-        if (!event.currentTarget.reportValidity()) return;
-        const scores = Array.from(byId('ratingScores').querySelectorAll('select'), select => Number(select.value));
+        const scores = Array.from(byId('ratingScores').querySelectorAll('select'),
+            select => select.value === '' ? null : Number(select.value));
+        if (scores.every(score => score === null)) {
+            byId('ratingError').textContent = 'Choose a score or Neutral for at least one team.';
+            return;
+        }
         updateRating('vote', { roundId: event.currentTarget.dataset.roundId, scores }, event.submitter || event.currentTarget.querySelector('button'));
     });
 
@@ -521,8 +566,10 @@
         byId('eventRatingStatsPage').hidden = false;
         byId('backToVoting').href = articleUrl(eventId) + '&view=vote';
         byId('backFromRatingStats').href = articleUrl(eventId);
-        api.ratingStats(eventId).then(result => renderRatingStats(result.data))
-            .catch(error => { byId('eventRatingStatsStatus').textContent = error.message; });
+        Promise.all([api.ratingStats(eventId), permissions]).then(([result, { canManage }]) => {
+            canManageRatingStats = Boolean(canManage);
+            renderRatingStats(result.data);
+        }).catch(error => { byId('eventRatingStatsStatus').textContent = error.message; });
     } else if (eventId && votingPage) {
         byId('eventsDirectory').hidden = true;
         byId('eventVotingPage').hidden = false;
